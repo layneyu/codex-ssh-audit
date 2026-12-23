@@ -1,0 +1,2264 @@
+#!/usr/bin/env python3
+import fcntl
+import base64
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+
+SSH_BIN = os.environ.get("CODEX_SSH_REAL_BIN", "/usr/bin/ssh")
+TMUX_BIN = shutil.which("tmux") or (
+    "/opt/homebrew/bin/tmux" if Path("/opt/homebrew/bin/tmux").exists() else "tmux"
+)
+LATEST_SESSION = Path.home() / ".cache" / "codex-ssh" / "latest-tmux-session"
+LATEST_AUDIT_LOG = Path.home() / ".cache" / "codex-ssh" / "latest-tmux-audit-log"
+SESSIONS_FILE = Path.home() / ".cache" / "codex-ssh" / "sessions.json"
+SESSIONS_LOCK = Path.home() / ".cache" / "codex-ssh" / "sessions.lock"
+SESSION_PREFIX = "codex-ssh-"
+DEFAULT_AUDIT_DIR = Path(
+    os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))
+) / "codex-ssh" / "tmux-audit"
+DEFAULT_WORKSPACE_AUDIT_DIR = Path(".codex") / "ssh-audit"
+MAX_SEND_FILE_BYTES = 64 * 1024
+RELAY_CONFIG_PATH = Path(
+    os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
+) / "codex-ssh" / "relay.json"
+TMUX_TERMINAL_HELPER = Path(__file__).with_name("tmux-attach-terminal")
+
+SSH_OPTIONS_WITH_VALUE = {
+    "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L",
+    "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w",
+}
+
+
+def print_help():
+    print("""usage: codex-ssh [wrapper-options] [ssh-options] destination [command]
+
+Creates and controls audited SSH sessions in tmux.
+
+Modes:
+  codex-ssh HOST          Start or reuse one interactive session for this
+                          cwd/user/host/port/options. Attach or use tmux.
+  codex-ssh --send-file PATH HOST
+                          Send one UTF-8 command block with literal newlines to
+                          an existing interactive session for the same target
+                          and SSH options.
+  codex-ssh --wait HOST CMD
+                          Run one command, return its output/status, then close
+                          the temporary tmux session automatically.
+
+Wrapper options:
+  --help, -h              show this help and exit
+  --new                   always create a new tmux session
+  --no-terminal           explicitly suppress the local audit terminal
+  --wait-terminal         open a live audit-log window for --wait (default)
+  --wait                  wait for SSH, then return its combined output and exit code
+  --list                  list active codex-ssh sessions
+  --kill [destination]    stop a session (or the latest session)
+  --kill-all              stop every codex-ssh session
+  --cleanup               remove completed/orphan sessions and stale credentials
+  --password-file PATH    read the SSH password from PATH
+  --stdin-file PATH       forward PATH as standard input in --wait mode
+  --send-file PATH        paste PATH once into an existing interactive session;
+                          normalize line endings and append the final newline
+  --target HOST[:PORT]    enter HOST as the final hop through the SSH
+                          destination; optional port is for the final hop
+                          and is included in tmux and audit log names
+  --purpose TEXT          bilingual or single-language purpose description
+                          recorded at the top of the audit log
+  --purpose-zh TEXT       Chinese purpose description for the audit log header
+  --purpose-en TEXT       English purpose description for the audit log header
+  --read-only             mark this session as read-only in the audit header
+  --mutating              mark this session as mutating/write in the audit header
+
+Automation guidance:
+  First open the interactive session and verify its target prompt. For multiple
+  independent checks, use --send-file with real newlines, a # explanation before
+  every command, and explicit output boundaries. The terminal may first display
+  the complete pasted block as an overview, then execute it command by command.
+  Input must be non-empty UTF-8 text without NUL bytes and at most 64 KiB.
+  Prefer --wait with a short remote argv and --stdin-file for complex or larger
+  scripts. Script input disables pseudo-TTY allocation on every SSH hop.
+  Do not use --new unless parallel interactive sessions are required.
+
+SSH options and arguments are passed through to /usr/bin/ssh.
+""")
+def split_codex_options(args):
+    clean_args = []
+    control_modes = []
+    options = {
+        "command": "connect",
+        "force_new": False,
+        "no_terminal": False,
+        "wait_terminal": False,
+        "wait": False,
+        "kill_target": "",
+        "password_file": os.environ.get("CODEX_SSH_PASSWORD_FILE", ""),
+        "stdin_file": "",
+        "send_file": "",
+        "final_target": "",
+        "password_source": "",
+        "purpose": os.environ.get("CODEX_SSH_PURPOSE", ""),
+        "purpose_zh": os.environ.get("CODEX_SSH_PURPOSE_ZH", ""),
+        "purpose_en": os.environ.get("CODEX_SSH_PURPOSE_EN", ""),
+        "read_only": os.environ.get("CODEX_SSH_READ_ONLY", ""),
+    }
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            clean_args.extend(args[i + 1 :])
+            break
+        if arg == "--new":
+            options["force_new"] = True
+            i += 1
+            continue
+        if arg == "--no-terminal":
+            options["no_terminal"] = True
+            i += 1
+            continue
+        if arg == "--wait-terminal":
+            options["wait_terminal"] = True
+            i += 1
+            continue
+        if arg == "--wait":
+            options["wait"] = True
+            i += 1
+            continue
+        if arg == "--list":
+            options["command"] = "list"
+            control_modes.append("list")
+            i += 1
+            continue
+        if arg == "--kill-all":
+            options["command"] = "kill-all"
+            control_modes.append("kill-all")
+            i += 1
+            continue
+        if arg == "--cleanup":
+            options["command"] = "cleanup"
+            control_modes.append("cleanup")
+            i += 1
+            continue
+        if arg == "--kill":
+            options["command"] = "kill"
+            control_modes.append("kill")
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                options["kill_target"] = args[i + 1]
+                i += 2
+            else:
+                i += 1
+            continue
+        if arg == "--password-file":
+            if i + 1 >= len(args):
+                raise RuntimeError("--password-file requires a path")
+            options["password_file"] = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--password-file="):
+            options["password_file"] = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg == "--stdin-file":
+            if i + 1 >= len(args):
+                raise RuntimeError("--stdin-file requires a path")
+            options["stdin_file"] = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--stdin-file="):
+            options["stdin_file"] = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg == "--send-file":
+            if i + 1 >= len(args):
+                raise RuntimeError("--send-file requires a path")
+            if not args[i + 1]:
+                raise RuntimeError("--send-file requires a path")
+            options["command"] = "send-file"
+            control_modes.append("send-file")
+            options["send_file"] = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--send-file="):
+            if not arg.split("=", 1)[1]:
+                raise RuntimeError("--send-file requires a path")
+            options["command"] = "send-file"
+            control_modes.append("send-file")
+            options["send_file"] = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg == "--target":
+            if i + 1 >= len(args):
+                raise RuntimeError("--target requires a host")
+            if not args[i + 1].strip():
+                raise RuntimeError("--target requires a host")
+            options["final_target"] = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--target="):
+            final_target = arg.split("=", 1)[1]
+            if not final_target.strip():
+                raise RuntimeError("--target requires a host")
+            options["final_target"] = final_target
+            i += 1
+            continue
+        if arg == "--purpose":
+            if i + 1 >= len(args):
+                raise RuntimeError("--purpose requires text")
+            options["purpose"] = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--purpose="):
+            options["purpose"] = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg == "--purpose-zh":
+            if i + 1 >= len(args):
+                raise RuntimeError("--purpose-zh requires text")
+            options["purpose_zh"] = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--purpose-zh="):
+            options["purpose_zh"] = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg == "--purpose-en":
+            if i + 1 >= len(args):
+                raise RuntimeError("--purpose-en requires text")
+            options["purpose_en"] = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--purpose-en="):
+            options["purpose_en"] = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg == "--read-only":
+            options["read_only"] = "yes"
+            i += 1
+            continue
+        if arg in ("--mutating", "--write"):
+            options["read_only"] = "no"
+            i += 1
+            continue
+        clean_args.append(arg)
+        i += 1
+
+    if os.environ.get("CODEX_SSH_PASSWORD"):
+        options["password_source"] = "CODEX_SSH_PASSWORD"
+    elif options["password_file"]:
+        options["password_source"] = "password_file"
+    else:
+        options["password_source"] = ""
+    send_file_modes = [mode for mode in control_modes if mode == "send-file"]
+    if send_file_modes and (
+        options["wait"]
+        or options["stdin_file"]
+        or options["force_new"]
+        or len(send_file_modes) != 1
+        or any(mode != "send-file" for mode in control_modes)
+    ):
+        raise RuntimeError(
+            "--send-file cannot be combined with --wait, --stdin-file, "
+            "--new, or another control mode"
+        )
+    if options["stdin_file"] and not options["wait"]:
+        raise RuntimeError("--stdin-file requires --wait")
+    return clean_args, options
+
+
+def safe_filename(value):
+    return re.sub(r"[^A-Za-z0-9_.@:-]+", "_", value or "unknown").strip("._") or "unknown"
+
+
+def safe_tmux_name(value):
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", value or "unknown").strip("-_") or "unknown"
+
+
+def parse_destination(args):
+    user = ""
+    host = ""
+    port = ""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            i += 1
+            break
+        if arg in ("-p", "-l") and i + 1 < len(args):
+            if arg == "-p":
+                port = args[i + 1]
+            else:
+                user = args[i + 1]
+            i += 2
+            continue
+        if arg.startswith("-p") and len(arg) > 2:
+            port = arg[2:]
+            i += 1
+            continue
+        if arg.startswith("-l") and len(arg) > 2:
+            user = arg[2:]
+            i += 1
+            continue
+        if arg in SSH_OPTIONS_WITH_VALUE:
+            i += 2
+            continue
+        if arg.startswith("-o") and len(arg) > 2:
+            i += 1
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        break
+
+    if i < len(args):
+        destination = args[i]
+        if "@" in destination:
+            dest_user, dest_host = destination.rsplit("@", 1)
+            user = user or dest_user
+            host = dest_host
+        else:
+            host = destination
+
+    _, assignments = ssh_option_state(args)
+    configured_user = assignment_text(assignments, "User")
+    configured_host = assignment_text(assignments, "HostName")
+    configured_port = assignment_text(assignments, "Port")
+    return {
+        "user": user or configured_user,
+        "host": configured_host or host or "unknown-host",
+        "port": port or configured_port or "22",
+    }
+
+
+def ssh_option_state(args):
+    """Return short flags and -o assignments before the destination only."""
+    flags = []
+    assignments = []
+    limit = destination_index(args)
+    i = 0
+    while i < limit:
+        arg = args[i]
+        if arg == "--":
+            break
+        if arg == "-o":
+            if i + 1 < limit:
+                assignments.append(args[i + 1])
+            i += 2
+            continue
+        if arg.startswith("-o") and len(arg) > 2:
+            assignments.append(arg[2:])
+            i += 1
+            continue
+        if arg in SSH_OPTIONS_WITH_VALUE:
+            i += 2
+            continue
+        if arg.startswith("-") and not arg.startswith("--"):
+            leading_option = arg[:2]
+            if leading_option in SSH_OPTIONS_WITH_VALUE:
+                i += 1
+                continue
+            flags.extend(arg[1:])
+        i += 1
+    return flags, assignments
+
+
+def assignment_value(assignments, name):
+    return [value.lower() for value in assignment_texts(assignments, name)]
+
+
+def assignment_texts(assignments, name):
+    expected = name.lower()
+    values = []
+    for assignment in assignments:
+        key, separator, value = assignment.partition("=")
+        if separator and key.strip().lower() == expected:
+            values.append(value.strip())
+    return values
+
+
+def assignment_text(assignments, name):
+    values = assignment_texts(assignments, name)
+    return values[0] if values else ""
+
+
+def add_jump_agent_forwarding(args, final_target):
+    if not final_target:
+        return args
+    flags, assignments = ssh_option_state(args)
+    if "A" in flags or "yes" in assignment_value(
+        assignments, "ForwardAgent"
+    ):
+        return args
+    return ["-A", *args]
+
+
+def add_interactive_tty(args, final_target):
+    """Keep a target hop interactive when the outer SSH has a remote command."""
+    if not final_target:
+        return args
+    flags, assignments = ssh_option_state(args)
+    if "t" in flags or assignment_value(assignments, "RequestTTY"):
+        return args
+    return ["-tt", *args]
+
+
+def add_no_tty(args):
+    """Keep stdin payloads byte-stable by refusing an explicit TTY request."""
+    flags, assignments = ssh_option_state(args)
+    if "t" in flags:
+        raise RuntimeError(
+            "--stdin-file cannot be combined with a short option containing -t"
+        )
+    if "n" in flags or "f" in flags:
+        raise RuntimeError(
+            "--stdin-file cannot be combined with SSH options that discard stdin"
+        )
+    request_tty = assignment_value(assignments, "RequestTTY")
+    if any(value != "no" for value in request_tty):
+        raise RuntimeError("--stdin-file requires RequestTTY=no")
+    stdin_null = assignment_value(assignments, "StdinNull")
+    if any(value != "no" for value in stdin_null):
+        raise RuntimeError("--stdin-file requires StdinNull=no")
+    fork_after_authentication = assignment_value(
+        assignments, "ForkAfterAuthentication"
+    )
+    if any(value != "no" for value in fork_after_authentication):
+        raise RuntimeError(
+            "--stdin-file cannot fork after authentication because that discards stdin"
+        )
+
+    prefix = []
+    if "T" not in flags and not request_tty:
+        prefix.append("-T")
+    if not stdin_null:
+        prefix.extend(["-o", "StdinNull=no"])
+    return [*prefix, *args]
+
+
+def destination_index(args):
+    """Return the argv index of the SSH destination token."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            return i + 1
+        if arg in ("-p", "-l") or arg in SSH_OPTIONS_WITH_VALUE:
+            i += 2
+            continue
+        if arg == "-o":
+            i += 2
+            continue
+        if arg.startswith("-p") and len(arg) > 2:
+            i += 1
+            continue
+        if arg.startswith("-l") and len(arg) > 2:
+            i += 1
+            continue
+        if arg.startswith("-o") and len(arg) > 2:
+            i += 1
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        return i
+    return i
+
+
+def load_relay_config():
+    """Load optional local relay defaults from env or ~/.config/codex-ssh/relay.json."""
+    config = {}
+    if RELAY_CONFIG_PATH.exists():
+        try:
+            loaded = json.loads(RELAY_CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                config.update(loaded)
+        except (OSError, ValueError):
+            pass
+    env_aliases = os.environ.get("CODEX_SSH_RELAY_ALIASES", "").strip()
+    if env_aliases:
+        config["aliases"] = [item.strip() for item in env_aliases.split(",") if item.strip()]
+    if os.environ.get("CODEX_SSH_RELAY_HOST"):
+        config["host"] = os.environ["CODEX_SSH_RELAY_HOST"].strip()
+    if os.environ.get("CODEX_SSH_RELAY_USER"):
+        config["user"] = os.environ["CODEX_SSH_RELAY_USER"].strip()
+    if os.environ.get("CODEX_SSH_RELAY_PORT"):
+        config["port"] = os.environ["CODEX_SSH_RELAY_PORT"].strip()
+    if os.environ.get("CODEX_SSH_HOP_SUDO", "").strip() in ("1", "true", "yes"):
+        config["hop_sudo"] = True
+    return config
+
+
+def normalize_relay_args(args):
+    """Apply configured relay defaults without overriding explicit choices."""
+    config = load_relay_config()
+    aliases = set(config.get("aliases") or [])
+    relay_host = str(config.get("host") or "").strip()
+    if relay_host:
+        aliases.add(relay_host)
+    if not aliases:
+        return args
+
+    index = destination_index(args)
+    if index >= len(args):
+        return args
+
+    destination = args[index]
+    explicit_user = ""
+    host = destination
+    if "@" in destination:
+        explicit_user, host = destination.rsplit("@", 1)
+    if host not in aliases:
+        return args
+
+    normalized = list(args)
+    relay_user = str(config.get("user") or "").strip()
+    target_host = relay_host or host
+    if relay_user and (not explicit_user or explicit_user == "root"):
+        normalized[index] = f"{relay_user}@{target_host}"
+    elif relay_host and host != relay_host:
+        normalized[index] = f"{explicit_user}@{relay_host}" if explicit_user else relay_host
+
+    relay_port = str(config.get("port") or "").strip()
+    if not relay_port:
+        return normalized
+
+    has_explicit_port = False
+    i = 0
+    while i < index:
+        arg = normalized[i]
+        if arg == "-p" and i + 1 < index:
+            has_explicit_port = True
+            break
+        if arg.startswith("-p") and len(arg) > 2:
+            has_explicit_port = True
+            break
+        if arg == "-o" and i + 1 < index:
+            if normalized[i + 1].split("=", 1)[0].strip().lower() == "port":
+                has_explicit_port = True
+                break
+            i += 2
+            continue
+        if arg.startswith("-o") and len(arg) > 2:
+            if arg[2:].split("=", 1)[0].strip().lower() == "port":
+                has_explicit_port = True
+                break
+        i += 1
+    if not has_explicit_port:
+        normalized[index:index] = ["-p", relay_port]
+    return normalized
+
+
+def build_final_hop_args(args, final_target, no_tty=False):
+    """Replace a relay shell with an exec'd, target-scoped second hop."""
+    if not final_target:
+        return args
+    target_host = final_target
+    target_port = ""
+    if ":" in final_target:
+        possible_host, possible_port = final_target.rsplit(":", 1)
+        if possible_port.isdigit():
+            if not 1 <= int(possible_port) <= 65535:
+                raise RuntimeError("--target port must be between 1 and 65535")
+            target_host, target_port = possible_host, possible_port
+    index = destination_index(args)
+    if index >= len(args):
+        raise RuntimeError("--target requires an SSH destination")
+    outer_args = args[: index + 1]
+    remote_command = args[index + 1 :]
+    config = load_relay_config()
+    hop_user = str(config.get("hop_user") or os.environ.get("CODEX_SSH_HOP_USER") or "root").strip()
+    hop = ["sudo", "-n", "-i", "--", SSH_BIN] if config.get("hop_sudo") else [SSH_BIN]
+    if no_tty:
+        # OpenSSH 7.x does not recognize StdinNull.  The legacy default already
+        # keeps stdin open, so only disable TTY allocation on the relay hop.
+        hop.append("-T")
+    if target_port:
+        hop.extend(["-p", target_port])
+    hop.extend(["-o", "BatchMode=yes", f"{hop_user}@{target_host}", *remote_command])
+    return [*outer_args, shlex.join(hop)]
+
+
+def connection_options(args):
+    """Fingerprint option-bearing connections without changing legacy keys."""
+    index = destination_index(args)
+    options = list(args[:index])
+    if not options:
+        return []
+    destination = args[index] if index < len(args) else ""
+    return [*options, "<destination>", destination]
+
+
+def session_key(destination, cwd=None, final_target="", connection_options=None):
+    cwd = str(cwd or Path.cwd())
+    user = destination["user"] or ""
+    key = f"{cwd}|{user}@{destination['host']}:{destination['port']}"
+    if final_target:
+        key = f"{key}|target={final_target}"
+    if connection_options:
+        encoded = json.dumps(
+            list(connection_options),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        key = f"{key}|options={hashlib.sha256(encoded).hexdigest()}"
+    return key
+
+
+def resolve_stdin_file(options):
+    value = options.get("stdin_file", "")
+    if not value:
+        return None
+    path = Path(value).expanduser()
+    if not path.is_file():
+        raise RuntimeError(f"stdin file is not a readable regular file: {path}")
+    try:
+        with path.open("rb"):
+            pass
+    except OSError as exc:
+        raise RuntimeError(f"cannot read stdin file {path}: {exc}") from exc
+    return path
+
+
+def resolve_send_file(value):
+    path = Path(value).expanduser()
+    if not path.is_file():
+        raise RuntimeError(f"send file is not a readable regular file: {path}")
+    try:
+        with path.open("rb") as payload_fh:
+            payload_bytes = payload_fh.read(MAX_SEND_FILE_BYTES + 1)
+    except OSError as exc:
+        raise RuntimeError(f"cannot read send file {path}: {exc}") from exc
+    if len(payload_bytes) > MAX_SEND_FILE_BYTES:
+        raise RuntimeError(
+            f"--send-file is limited to {MAX_SEND_FILE_BYTES} bytes; "
+            "use --wait --stdin-file for larger or complex scripts"
+        )
+    if not payload_bytes.strip():
+        raise RuntimeError("--send-file requires a non-empty command file")
+    if b"\0" in payload_bytes:
+        raise RuntimeError("--send-file does not accept NUL bytes")
+    try:
+        payload = payload_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError("--send-file requires UTF-8 text") from exc
+    payload = payload.replace("\r\n", "\n").replace("\r", "\n")
+    if not payload.endswith("\n"):
+        payload += "\n"
+    return path, payload
+
+
+def load_sessions():
+    if not SESSIONS_FILE.exists():
+        return {}
+    try:
+        data = json.loads(SESSIONS_FILE.read_text())
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_sessions(sessions):
+    SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SESSIONS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(sessions, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    tmp.replace(SESSIONS_FILE)
+
+
+@contextmanager
+def locked_sessions():
+    SESSIONS_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with SESSIONS_LOCK.open("a+") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        sessions = load_sessions()
+        try:
+            yield sessions
+        finally:
+            save_sessions(sessions)
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def tmux_session_exists(session):
+    return subprocess.run(
+        [TMUX_BIN, "has-session", "-t", f"={session}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def open_terminal_for_tmux(session, title, log_path=None):
+    """Open a separate local terminal and attach it to an existing session."""
+    if os.environ.get("CODEX_NO_TERMINAL", "").lower() in {"1", "true", "yes"}:
+        return False
+    if not TMUX_TERMINAL_HELPER.exists():
+        print(f"警告: tmux终端启动器不存在: {TMUX_TERMINAL_HELPER}", file=sys.stderr)
+        return False
+    cmd = [str(TMUX_TERMINAL_HELPER), session, title]
+    if log_path:
+        cmd.append(str(log_path))
+    return launch_audit_terminal(cmd)
+
+
+def open_terminal_for_wait(log_path, title, watch_pid=None):
+    """Open a terminal that follows a --wait audit log until its exit marker or owner PID exits."""
+    if os.environ.get("CODEX_NO_TERMINAL", "").lower() in {"1", "true", "yes"}:
+        return False
+    if not TMUX_TERMINAL_HELPER.exists():
+        print(f"警告: tmux终端启动器不存在: {TMUX_TERMINAL_HELPER}", file=sys.stderr)
+        return False
+    cmd = [str(TMUX_TERMINAL_HELPER), "--log"]
+    if watch_pid:
+        cmd.extend(["--pid", str(watch_pid)])
+    cmd.extend([str(log_path), title])
+    return launch_audit_terminal(cmd)
+
+
+def launch_audit_terminal(cmd):
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print("警告: 当前环境没有图形桌面，无法打开 SSH 审计窗口", file=sys.stderr)
+        return False
+    try:
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, timeout=8)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"警告: SSH 审计窗口启动失败: {error}", file=sys.stderr)
+        return False
+    if result.returncode:
+        print(f"警告: SSH 审计窗口启动器退出码 {result.returncode}", file=sys.stderr)
+        return False
+    return True
+
+
+def configure_ssh_tmux_display(session, target):
+    """Keep the audit terminal's status bar independent of the session ID."""
+    label = str(target).replace("#", "##")
+    subprocess.run(
+        [TMUX_BIN, "set-option", "-t", session, "status-left", f"ssh: {label} "],
+        check=True,
+    )
+    subprocess.run(
+        [TMUX_BIN, "set-option", "-t", session, "status-left-length", "50"],
+        check=True,
+    )
+    subprocess.run(
+        [TMUX_BIN, "set-option", "-t", session, "status-right", "%H:%M %d-%b-%y"],
+        check=True,
+    )
+    subprocess.run(
+        [TMUX_BIN, "set-option", "-t", session, "mouse", "on"],
+        check=True,
+    )
+    subprocess.run(
+        [TMUX_BIN, "set-option", "-t", session, "history-limit", "50000"],
+        check=True,
+    )
+
+
+def tmux_pane_state(session):
+    result = subprocess.run(
+        [
+            TMUX_BIN,
+            "display-message",
+            "-p",
+            "-t",
+            f"={session}:0.0",
+            "#{pane_dead}\t#{pane_pid}",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    fields = result.stdout.rstrip("\n").split("\t")
+    if len(fields) != 2 or not fields[1].isdigit():
+        return None
+    pane_pid = int(fields[1])
+    foreground = subprocess.run(
+        ["ps", "-o", "tpgid=", "-p", str(pane_pid)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    foreground_text = foreground.stdout.strip()
+    if foreground.returncode != 0 or not foreground_text.isdigit():
+        return None
+    foreground_pid = int(foreground_text)
+    if foreground_pid <= 0:
+        return None
+    return {
+        "dead": fields[0] == "1",
+        "pane_pid": pane_pid,
+        "foreground_pid": foreground_pid,
+    }
+
+
+def wait_for_remote_foreground(session, pane_pid, timeout_seconds=1.0):
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        state = tmux_pane_state(session)
+        if (
+            state
+            and not state["dead"]
+            and state["pane_pid"] == pane_pid
+            and state["foreground_pid"] != pane_pid
+        ):
+            return state
+        time.sleep(0.02)
+    return None
+
+
+def tmux_pane_accepts_remote_input(record):
+    if record.get("interactive") is not True:
+        return False
+    expected_pane_pid = record.get("pane_pid")
+    expected_foreground_pid = record.get("foreground_pid")
+    if not isinstance(expected_pane_pid, int) or not isinstance(
+        expected_foreground_pid, int
+    ):
+        return False
+    state = tmux_pane_state(record.get("session", ""))
+    return bool(
+        state
+        and not state["dead"]
+        and state["pane_pid"] == expected_pane_pid
+        and state["foreground_pid"] == expected_foreground_pid
+        and state["foreground_pid"] != state["pane_pid"]
+    )
+
+
+def record_has_exited(record):
+    session = record.get("session", "")
+    return not session or not tmux_session_exists(session)
+
+
+def prune_sessions(sessions):
+    kept = {}
+    for key, record in sessions.items():
+        session = record.get("session", "")
+        if session and not record_has_exited(record):
+            kept[key] = record
+    return kept
+
+
+def prune_sessions_in_place(sessions):
+    kept = prune_sessions(sessions)
+    sessions.clear()
+    sessions.update(kept)
+
+
+def rekey_sessions_in_place(sessions):
+    """Migrate legacy target records without clearing live tmux sessions."""
+    rekeyed = {}
+    for stored_key, record in sessions.items():
+        if not isinstance(record, dict) or not record.get("host"):
+            rekeyed[stored_key] = record
+            continue
+        destination = {
+            "user": record.get("user", ""),
+            "host": record.get("host", "unknown-host"),
+            "port": record.get("port", "22"),
+        }
+        canonical_key = session_key(
+            destination,
+            cwd=record.get("cwd") or Path.cwd(),
+            final_target=record.get("final_target", ""),
+            connection_options=record.get("connection_options", []),
+        )
+        if canonical_key in rekeyed and canonical_key != stored_key:
+            rekeyed[stored_key] = record
+            continue
+        record["key"] = canonical_key
+        rekeyed[canonical_key] = record
+    sessions.clear()
+    sessions.update(rekeyed)
+
+
+def load_pruned_sessions():
+    with locked_sessions() as sessions:
+        prune_sessions_in_place(sessions)
+        rekey_sessions_in_place(sessions)
+        return dict(sessions)
+
+
+def register_session_record(key, record):
+    with locked_sessions() as sessions:
+        sessions[key] = record
+
+
+def unregister_session_record(session):
+    with locked_sessions() as sessions:
+        for key, record in list(sessions.items()):
+            if record.get("session") == session:
+                sessions.pop(key, None)
+
+
+def update_latest(record):
+    LATEST_SESSION.parent.mkdir(parents=True, exist_ok=True)
+    LATEST_SESSION.write_text(record["session"] + "\n")
+    LATEST_AUDIT_LOG.parent.mkdir(parents=True, exist_ok=True)
+    LATEST_AUDIT_LOG.write_text(record["audit_log"] + "\n")
+
+
+def sync_audit_from_tmux(record):
+    session = record.get("session", "")
+    audit_log = record.get("audit_log", "")
+    if not session or not audit_log or not tmux_session_exists(session):
+        return
+
+    capture = subprocess.run(
+        [TMUX_BIN, "capture-pane", "-p", "-t", f"{session}:0.0", "-S", "-"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    if capture.returncode != 0:
+        return
+
+    log_path = Path(audit_log)
+    marker = "\n# ssh scrollback sync\n"
+    # Scrollback is a diagnostic snapshot and can duplicate prior output.
+    # Append it instead of rewriting the audit log, which could erase reuse
+    # annotations or concurrent pipe-pane output.
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(marker + capture.stdout)
+
+
+def workspace_audit_hardlink(log_path):
+    workspace_dir = Path(os.environ.get("CODEX_SSH_WORKSPACE_AUDIT_DIR", str(DEFAULT_WORKSPACE_AUDIT_DIR))).expanduser()
+    if not workspace_dir.is_absolute():
+        workspace_dir = Path.cwd() / workspace_dir
+    workspace_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    workspace_dir.chmod(0o700)
+    gitignore = workspace_dir / ".gitignore"
+    if not gitignore.exists():
+        gitignore.write_text("*\n!.gitignore\n")
+
+    workspace_log_path = workspace_dir / log_path.name
+    if workspace_log_path.exists():
+        workspace_log_path.unlink()
+    os.link(log_path, workspace_log_path)
+    return workspace_log_path
+
+
+def audit_paths(destination, session, final_target=""):
+    audit_dir = Path(os.environ.get("CODEX_SSH_AUDIT_DIR", str(DEFAULT_AUDIT_DIR))).expanduser()
+    audit_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    audit_dir.chmod(0o700)
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    user_part = f"{destination['user']}@" if destination["user"] else ""
+    target = safe_filename(f"{user_part}{destination['host']}_p{destination['port']}")
+    if final_target:
+        target = f"{target}_to_{safe_filename(final_target)}"
+    session_name = safe_filename(session)
+    log_path = audit_dir / f"{target}_{timestamp}_{session_name}.log"
+    return log_path
+
+
+def initialize_audit_log(log_path):
+    """Create or truncate an audit log with a fixed private mode."""
+    descriptor = os.open(
+        log_path,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+        0o600,
+    )
+    os.close(descriptor)
+    log_path.chmod(0o600)
+
+
+def redact_sensitive_text(text):
+    return re.sub(
+        r"(?i)(password|token|secret|mysql_pwd)(\s*[=:]\s*)[^\s'\";]+",
+        r"\1\2<redacted>",
+        text,
+    )
+
+
+def stdin_audit_metadata(stdin_path, args):
+    if stdin_path is None:
+        return []
+    raw_bytes = stdin_path.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    lines = [
+        f"# stdin_file: {stdin_path}",
+        f"# stdin_sha256: {digest}",
+        f"# executed command: {redact_sensitive_text(shlex.join([SSH_BIN, *args]))} < {stdin_path}",
+    ]
+    if b"\x00" not in raw_bytes:
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            text = ""
+        if text:
+            redacted = redact_sensitive_text(text).rstrip("\r\n")
+            max_chars = 16384
+            if len(redacted) > max_chars:
+                redacted = redacted[:max_chars] + f"\n... [truncated sha256={digest}]"
+            lines.extend(["===== STDIN COMMANDS =====", redacted])
+    return lines
+
+
+def decoded_command_metadata(args):
+    command_text = " ".join(args)
+    match = re.search(
+        r"(?:echo|printf(?:\s+['\"]%s['\"])?)[\s]+"
+        r"(['\"]?)([A-Za-z0-9+/=]{32,})\1[\s]+\|[\s]+"
+        r"base64[\s]+-d[\s]+\|[\s]+(?:sh|bash)\b",
+        command_text,
+    )
+    if not match:
+        return []
+    try:
+        decoded = base64.b64decode(match.group(2), validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return []
+    redacted = redact_sensitive_text(decoded)
+    one_line = redacted.replace("\r", "\\r").replace("\n", "\\n")
+    if len(one_line) > 4096:
+        digest = hashlib.sha256(decoded.encode("utf-8")).hexdigest()
+        one_line = one_line[:4096] + f"... [truncated sha256={digest}]"
+    return [f"# decoded command: {one_line}"]
+
+
+def normalize_purpose_text(text):
+    return re.sub(r"\s+", " ", (text or "")).strip()
+
+
+def extract_raw_remote_command(args):
+    index = destination_index(args)
+    if index + 1 >= len(args):
+        return ""
+    return " ".join(args[index + 1 :]).strip()
+
+
+def extract_script_comment(text):
+    for raw_line in (text or "").splitlines()[:12]:
+        line = raw_line.strip()
+        if not line or line.startswith("#!"):
+            continue
+        if line.startswith("#"):
+            comment = line.lstrip("#").strip()
+            if comment:
+                return redact_sensitive_text(comment)[:120]
+        else:
+            break
+    return ""
+
+
+def summarize_ansible_command(command_text):
+    if not re.search(r"(?:^|\s|/)ansible(?:-playbook)?\b", command_text):
+        return None
+    if "ansible-playbook" in command_text:
+        pb_match = re.search(r"([^\s'\";]+\.ya?ml)\b", command_text)
+        limit_match = re.search(r"(?:--limit|-l)\s+([^\s'\";]+)", command_text)
+        pb_name = Path(pb_match.group(1)).name if pb_match else "playbook"
+        limit = limit_match.group(1) if limit_match else ""
+        if limit:
+            return (
+                f"通过 Ansible Playbook 在 {limit} 上执行 {pb_name}",
+                f"Run Ansible Playbook {pb_name} on {limit}",
+            )
+        return (
+            f"执行 Ansible Playbook {pb_name}",
+            f"Run Ansible Playbook {pb_name}",
+        )
+
+    pattern_match = re.search(r"(?:^|\s|/)ansible\s+([^\s'\";]+)", command_text)
+    limit_match = re.search(r"(?:--limit|-l)\s+([^\s'\";]+)", command_text)
+    module_match = re.search(r"(?:\s|^)-m\s+([^\s'\";]+)", command_text)
+    arg_match = re.search(r"(?:\s|^)-a\s+(['\"])(.*?)\1", command_text)
+    if not arg_match:
+        arg_match = re.search(r"(?:\s|^)-a\s+([^\s'\";]+)", command_text)
+
+    group = pattern_match.group(1) if pattern_match else ""
+    limit = limit_match.group(1) if limit_match else ""
+    module = module_match.group(1) if module_match else "command"
+    arg_val = arg_match.group(arg_match.lastindex).strip() if arg_match else ""
+    arg_val = redact_sensitive_text(arg_val)
+
+    scope_zh = f" ({group})" if group and not group.startswith("-") else ""
+    scope_en = f" ({group})" if group and not group.startswith("-") else ""
+    hosts_zh = f" 在 {limit} 上" if limit else ""
+    hosts_en = f" on {limit}" if limit else ""
+
+    if module == "script" and arg_val:
+        script_name = Path(arg_val.split()[0]).name
+        return (
+            f"通过 Ansible{scope_zh}{hosts_zh}执行脚本 {script_name}",
+            f"Run script {script_name} via Ansible{scope_en}{hosts_en}",
+        )
+    if arg_val:
+        preview = arg_val if len(arg_val) <= 80 else arg_val[:77] + "..."
+        return (
+            f"通过 Ansible{scope_zh}{hosts_zh}执行 ({module}): {preview}",
+            f"Run via Ansible{scope_en}{hosts_en} ({module}): {preview}",
+        )
+    return (
+        f"通过 Ansible{scope_zh}{hosts_zh}执行模块 {module}",
+        f"Run Ansible module {module}{scope_en}{hosts_en}",
+    )
+
+
+def strip_quoted_segments(text):
+    """Remove single/double-quoted segments so URL query params like >0 don't look like redirections."""
+    return re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", " '' ", text or "")
+
+
+def extract_analysis_text(raw_remote_command, stdin_path=None):
+    if stdin_path is not None:
+        try:
+            raw_bytes = stdin_path.read_bytes()
+            if b"\x00" not in raw_bytes:
+                return raw_bytes.decode("utf-8", errors="ignore")
+        except OSError:
+            return ""
+        return ""
+    cmd = normalize_purpose_text(raw_remote_command)
+    b64_pipe_match = re.search(
+        r"(?:echo|printf(?:\s+['\"]%s['\"])?)\s+(['\"]?)([A-Za-z0-9+/=]{32,})\1\s*\|\s*base64\s+-d\s*\|\s*(?:sh|bash)\b",
+        cmd,
+    )
+    if b64_pipe_match:
+        try:
+            return base64.b64decode(b64_pipe_match.group(2), validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            pass
+    return cmd
+
+
+def infer_read_only(raw_remote_command, codex_options, stdin_path=None):
+    explicit = (codex_options.get("read_only") or "").strip().lower()
+    if explicit in ("yes", "true", "1", "readonly", "read-only"):
+        return "yes (只读 / Read-only)"
+    if explicit in ("no", "false", "0", "write", "mutating"):
+        return "no (非只读，存在变更风险 / Mutating or write operation)"
+
+    if stdin_path is None and not normalize_purpose_text(raw_remote_command):
+        return "unknown (交互式会话，可能执行变更 / Interactive session, unknown)"
+
+    text = extract_analysis_text(raw_remote_command, stdin_path=stdin_path)
+    if not text.strip():
+        return "unknown (未识别内容，请核对 / Unclassified content)"
+
+    unquoted = strip_quoted_segments(text)
+    if re.search(r"(?:^|\s|/)ansible(?:-playbook)?\b", unquoted):
+        return "unknown (通过 Ansible 批量执行，请核对脚本或模块 / Batch Ansible execution, verify script/module)"
+
+    mutating_patterns = [
+        r"(?<![0-9-])>(?!&)",
+        r">>",
+        r"\b(rm|rmdir|mv|cp|install|mkdir|touch|chmod|chown|chgrp|ln|tee|dd|mkfs|fdisk|parted|kill|pkill|killall|reboot|shutdown|poweroff|halt|useradd|usermod|userdel|groupadd|passwd|apt|apt-get|yum|dnf|crontab)\b",
+        r"\b(pip|pip3|npm)\s+install\b",
+        r"\bsystemctl\s+(start|stop|restart|reload|enable|disable|mask|unmask)\b",
+        r"\bdocker\s+(run|exec|rm|rmi|stop|start|restart|kill|build|pull|push)\b",
+        r"\bdocker\s+compose\s+(up|down|restart|stop|start|rm)\b",
+        r"\bsed\s+(-[A-Za-z]*i|--in-place)\b",
+        r"\bcurl\b[^\n|]*\s(-X|--request)\s*(POST|PUT|DELETE|PATCH)\b",
+        r"\bcurl\b[^\n|]*\s(-d|--data|--data-raw|--data-binary|-F|--form)\b",
+    ]
+    for pattern in mutating_patterns:
+        if re.search(pattern, unquoted, flags=re.IGNORECASE):
+            return "no (非只读，存在变更或写入操作 / Mutating or write operation)"
+
+    if re.search(r"\bpython3?\b", unquoted) and re.search(
+        r"open\([^)]*['\"][wa]|write_text\(|write_bytes\(|\.unlink\(|os\.remove\(|os\.rename\(|shutil\.|subprocess\.",
+        text,
+    ):
+        return "no (非只读，脚本包含写入或子进程操作 / Script performs write or subprocess call)"
+
+    readonly_head_cmds = {
+        "curl", "wget", "python3", "python", "jq", "awk", "sed", "grep", "egrep",
+        "fgrep", "rg", "cat", "head", "tail", "less", "wc", "sort", "uniq", "cut",
+        "tr", "ls", "find", "stat", "df", "du", "free", "top", "htop", "ps", "pgrep",
+        "ss", "netstat", "lsof", "ip", "uptime", "uname", "hostname", "id", "whoami",
+        "date", "journalctl", "echo", "printf", "test", "[", "[[", "true", "false",
+        "if", "then", "else", "elif", "fi", "for", "do", "done", "while", "until",
+        "case", "esac", "in", "set", "export", "local", "readonly", "exit", "return",
+        "readlink", "realpath", "basename", "dirname", "which", "command", "type",
+        "md5sum", "sha256sum", "base64", "xargs", "strings", "file", "zcat", "zgrep",
+    }
+    segments = [seg.strip() for seg in re.split(r"\s*(?:\|\||&&|\||;|\n)\s*", unquoted) if seg.strip()]
+    all_readonly = True
+    for seg in segments:
+        if seg.startswith("#"):
+            continue
+        tokens = seg.split()
+        while tokens and (tokens[0] in ("if", "then", "else", "elif", "do", "!", "time") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0])):
+            if tokens[0] in ("for", "while", "until", "case"):
+                break
+            tokens = tokens[1:]
+        if not tokens:
+            continue
+        if tokens[0] in ("for", "while", "until", "case", "fi", "done", "esac", "{", "}", "[["):
+            continue
+        cmd_name = Path(tokens[0]).name
+        if cmd_name == "sudo":
+            rest = [t for t in tokens[1:] if not t.startswith("-")]
+            cmd_name = Path(rest[0]).name if rest else "sudo"
+            tokens = rest
+        if cmd_name == "timeout":
+            rest = [t for t in tokens[1:] if not t.startswith("-")]
+            rest = rest[1:] if rest else []
+            cmd_name = Path(rest[0]).name if rest else "timeout"
+            tokens = rest
+        if cmd_name == "systemctl":
+            non_flag = [t for t in tokens[1:] if not t.startswith("-")]
+            sub = non_flag[0] if non_flag else ""
+            if sub not in ("status", "is-active", "is-enabled", "list-units", "list-unit-files", "show"):
+                all_readonly = False
+                break
+        elif cmd_name == "docker":
+            non_flag = [t for t in tokens[1:] if not t.startswith("-")]
+            sub = non_flag[0] if non_flag else ""
+            if sub not in ("ps", "logs", "inspect", "stats", "images", "info", "version"):
+                all_readonly = False
+                break
+        elif cmd_name not in readonly_head_cmds:
+            all_readonly = False
+            break
+
+    if all_readonly and segments:
+        return "yes (只读 / Read-only)"
+    return "unknown (包含脚本或未归类命令，请核对内容 / Contains script or unclassified command)"
+
+
+def summarize_pipeline_stages(cmd):
+    parts = [p.strip() for p in re.split(r"\s*\|\s*", cmd) if p.strip()]
+    if len(parts) <= 1:
+        return "", ""
+    zh_stages = []
+    en_stages = []
+    for stage in parts[1:]:
+        head = Path(stage.split()[0]).name
+        if head in ("python3", "python"):
+            if "json" in stage:
+                zh_stages.append("python3 解析 JSON 并提取格式化结果")
+                en_stages.append("python3 to parse JSON and format results")
+            else:
+                zh_stages.append("python3 脚本处理输出")
+                en_stages.append("python3 script to process output")
+        elif head == "jq":
+            zh_stages.append("jq 提取/过滤 JSON 字段")
+            en_stages.append("jq to filter/extract JSON fields")
+        elif head in ("grep", "egrep", "rg"):
+            zh_stages.append("grep 筛选关键行")
+            en_stages.append("grep to filter matching lines")
+        elif head == "awk":
+            zh_stages.append("awk 提取字段/统计")
+            en_stages.append("awk to extract/aggregate fields")
+        elif head in ("head", "tail", "wc", "sort", "uniq"):
+            zh_stages.append(f"{head} 整理输出")
+            en_stages.append(f"{head} to format/count output")
+        else:
+            zh_stages.append(f"{head} 加工输出")
+            en_stages.append(f"{head} to process output")
+    return "、".join(zh_stages), ", then ".join(en_stages)
+
+
+def summarize_curl_pipeline(cmd, zh_target, en_target):
+    if not re.search(r"(?:^|\s|/)curl\b", cmd):
+        return None
+    url_match = re.search(r"(https?://[^\s'\"]+)", cmd)
+    if not url_match:
+        return None
+    raw_url = url_match.group(1)
+    parsed = urlparse(raw_url)
+    host_port = parsed.netloc or raw_url
+    path = parsed.path or "/"
+    qs = parse_qs(parsed.query)
+    proc_zh, proc_en = summarize_pipeline_stages(cmd)
+
+    if "/api/v1/query" in path or parsed.port == 8428 or parsed.port == 9090:
+        expr = unquote(qs.get("query", [""])[0]) if "query" in qs else unquote(parsed.query)
+        expr_clean = redact_sensitive_text(expr) or path
+        source_name = "VictoriaMetrics" if parsed.port == 8428 else "Prometheus/Metrics API"
+        proc_part_zh = f"，经 {proc_zh}" if proc_zh else ""
+        proc_part_en = f", piped to {proc_en}" if proc_en else ""
+        return (
+            f"在 {zh_target} 上通过 curl 从 {source_name} ({host_port}{path}) 查询指标表达式「{expr_clean}」的当前结果{proc_part_zh}，用于核对返回序列与数值并判断是否存在匹配异常",
+            f"On {en_target}, query {source_name} ({host_port}{path}) for '{expr_clean}' via curl{proc_part_en} to inspect matching series/values and verify whether anomalies exist",
+        )
+
+    method_match = re.search(r"(?:\s|^)(?:-X|--request)\s*(POST|PUT|DELETE|PATCH|GET)\b", cmd, re.IGNORECASE)
+    method = method_match.group(1).upper() if method_match else ("POST" if re.search(r"\s(-d|--data|--data-raw|-F|--form)\b", cmd) else "GET")
+    proc_part_zh = f"，经 {proc_zh}" if proc_zh else ""
+    proc_part_en = f", piped to {proc_en}" if proc_en else ""
+    return (
+        f"在 {zh_target} 上通过 curl ({method}) 请求 {host_port}{path}{proc_part_zh}，用于获取接口返回结果并判断服务/数据状态",
+        f"On {en_target}, send curl {method} request to {host_port}{path}{proc_part_en} to inspect response and check service/data status",
+    )
+
+
+def infer_bilingual_purpose(destination, raw_remote_command, codex_options, stdin_path=None):
+    user_prefix = f"{destination['user']}@" if destination.get("user") else ""
+    base_host = f"{user_prefix}{destination['host']}:{destination['port']}"
+    final_target = codex_options.get("final_target", "")
+    if final_target:
+        zh_target = f"经跳板机 {base_host} 访问目标主机 {final_target}"
+        en_target = f"{final_target} via jump host {base_host}"
+    else:
+        zh_target = base_host
+        en_target = base_host
+
+    if stdin_path is not None:
+        comment = ""
+        try:
+            raw_bytes = stdin_path.read_bytes()
+            if b"\x00" not in raw_bytes:
+                comment = extract_script_comment(raw_bytes.decode("utf-8", errors="ignore"))
+        except OSError:
+            comment = ""
+        zh = f"在 {zh_target} 上执行本地脚本 {stdin_path.name}"
+        en = f"Execute local script {stdin_path.name} on {en_target}"
+        if comment:
+            zh += f"（{comment}）"
+            en += f" ({comment})"
+        return zh, en
+
+    cmd = normalize_purpose_text(raw_remote_command)
+    if not cmd:
+        return (
+            f"打开交互式 SSH 会话（{zh_target}）",
+            f"Open interactive SSH session ({en_target})",
+        )
+
+    ansible_summary = summarize_ansible_command(cmd)
+    if ansible_summary:
+        return ansible_summary
+
+    curl_summary = summarize_curl_pipeline(cmd, zh_target, en_target)
+    if curl_summary:
+        return curl_summary
+
+    script_write_match = re.search(
+        r"base64\s+-d\s*>\s*([^\s'\";&|]+\.sh)\b",
+        cmd,
+    )
+    if script_write_match:
+        script_name = Path(script_write_match.group(1)).name
+        return (
+            f"在 {zh_target} 上下发并执行脚本 {script_name}",
+            f"Upload and run script {script_name} on {en_target}",
+        )
+
+    b64_pipe_match = re.search(
+        r"(?:echo|printf(?:\s+['\"]%s['\"])?)\s+(['\"]?)([A-Za-z0-9+/=]{32,})\1\s*\|\s*base64\s+-d\s*\|\s*(?:sh|bash)\b",
+        cmd,
+    )
+    if b64_pipe_match:
+        try:
+            decoded = base64.b64decode(b64_pipe_match.group(2), validate=True).decode("utf-8")
+            comment = extract_script_comment(decoded)
+            if comment:
+                return (
+                    f"在 {zh_target} 上执行内联脚本（{comment}）",
+                    f"Run inline script on {en_target} ({comment})",
+                )
+        except (ValueError, UnicodeDecodeError):
+            pass
+        return (
+            f"在 {zh_target} 上执行 Base64 解码脚本",
+            f"Run base64-decoded script on {en_target}",
+        )
+
+    redacted = redact_sensitive_text(cmd)
+    preview = redacted if len(redacted) <= 120 else redacted[:117] + "..."
+    return (
+        f"在 {zh_target} 上执行远程命令: {preview}",
+        f"Run remote command on {en_target}: {preview}",
+    )
+
+
+def audit_metadata_policy():
+    return "explicit-bypass" if os.environ.get("CODEX_SSH_ALLOW_AUTO_PURPOSE") == "1" else "default"
+
+
+def validate_explicit_audit_metadata(codex_options):
+    if os.environ.get("CODEX_SSH_ALLOW_AUTO_PURPOSE") == "1":
+        print("WARNING: explicit audit metadata enforcement bypassed; inferred labels are advisory", file=sys.stderr)
+        return
+    missing = []
+    if not (codex_options.get("read_only") or "").strip():
+        missing.append("--read-only 或 --mutating")
+    if not normalize_purpose_text(codex_options.get("purpose_zh", "")):
+        missing.append('--purpose-zh "中文目的说明（从哪里取什么值/做什么操作、做什么加工、期望结果/判断）"')
+    if not normalize_purpose_text(codex_options.get("purpose_en", "")):
+        missing.append('--purpose-en "English purpose description"')
+    if missing:
+        raise RuntimeError(
+            "codex-ssh 要求在非交互/--wait 会话中显式提供审计说明（除非设置 CODEX_SSH_ALLOW_AUTO_PURPOSE=1）；缺少参数:\n  - "
+            + "\n  - ".join(missing)
+        )
+
+
+def build_purpose_descriptions(destination, raw_remote_command, codex_options, stdin_path=None):
+    inferred_zh, inferred_en = infer_bilingual_purpose(
+        destination,
+        raw_remote_command,
+        codex_options,
+        stdin_path=stdin_path,
+    )
+    explicit_zh = normalize_purpose_text(codex_options.get("purpose_zh", ""))
+    explicit_en = normalize_purpose_text(codex_options.get("purpose_en", ""))
+    explicit_both = normalize_purpose_text(codex_options.get("purpose", ""))
+
+    if explicit_both:
+        has_cjk = bool(re.search(r"[\u4e00-\u9fff]", explicit_both))
+        if has_cjk and not explicit_zh:
+            explicit_zh = explicit_both
+        elif not has_cjk and not explicit_en:
+            explicit_en = explicit_both
+
+    purpose_zh = explicit_zh or (
+        f"{inferred_zh}（{explicit_en}）" if explicit_en else inferred_zh
+    )
+    purpose_en = explicit_en or (
+        f"{inferred_en} ({explicit_zh})" if explicit_zh else inferred_en
+    )
+    return redact_sensitive_text(purpose_zh), redact_sensitive_text(purpose_en)
+
+
+def build_pane_audit_banner(
+    log_path,
+    session,
+    destination,
+    purpose_zh="",
+    purpose_en="",
+    read_only="",
+    final_target="",
+):
+    user_prefix = f"{destination['user']}@" if destination.get("user") else ""
+    target = f"{user_prefix}{destination['host']}:{destination['port']}"
+    if final_target:
+        target = f"{target} -> {final_target}"
+    lines = [
+        "===== SSH AUDIT INFO =====",
+        f"started:    {time.strftime('%Y-%m-%d %H:%M:%S %z')}",
+        f"read_only:  {read_only}",
+        f"metadata_policy: {audit_metadata_policy()}",
+        f"purpose_zh: {purpose_zh}",
+        f"purpose_en: {purpose_en}",
+        f"target:     {target}",
+        f"cwd:        {Path.cwd()}",
+        f"session:    {session}",
+        f"audit_log:  {log_path}",
+        "==========================",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def create_audit_banner_file(banner_text):
+    fd, banner_path = tempfile.mkstemp(prefix="codex-ssh-banner-", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(banner_text)
+    os.chmod(banner_path, 0o600)
+    return Path(banner_path)
+
+
+def append_reuse_audit_note(record, codex_options, read_only, purpose_zh, purpose_en):
+    audit_log = record.get("audit_log", "")
+    if not audit_log:
+        return
+    has_explicit_metadata = bool(
+        (codex_options.get("read_only") or "").strip()
+        or normalize_purpose_text(codex_options.get("purpose", ""))
+        or normalize_purpose_text(codex_options.get("purpose_zh", ""))
+        or normalize_purpose_text(codex_options.get("purpose_en", ""))
+    )
+    if not has_explicit_metadata and audit_metadata_policy() != "explicit-bypass":
+        return
+    log_path = Path(audit_log)
+    if not log_path.exists():
+        return
+    lines = [
+        "",
+        "===== SESSION REUSED =====",
+        f"# reused_at: {time.strftime('%Y-%m-%d %H:%M:%S %z')}",
+        f"# metadata_policy: {audit_metadata_policy()}",
+        f"# read_only: {read_only}",
+        f"# purpose_zh: {purpose_zh}",
+        f"# purpose_en: {purpose_en}",
+        f"# cwd: {Path.cwd()}",
+        "==========================",
+        "",
+    ]
+    try:
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines))
+    except OSError:
+        pass
+
+
+def write_header(
+    log_path,
+    workspace_log_path,
+    session,
+    destination,
+    args,
+    password_source,
+    stdin_path=None,
+    purpose_zh="",
+    purpose_en="",
+    read_only="",
+):
+    cmd_line = shlex.join([SSH_BIN, *args])
+    if stdin_path is not None:
+        cmd_line = f"{cmd_line} < {stdin_path}"
+    header = [
+        f"# ssh audit started: {time.strftime('%Y-%m-%d %H:%M:%S %z')}",
+        f"# metadata_policy: {audit_metadata_policy()}",
+        f"# read_only: {read_only}",
+        f"# purpose_zh: {purpose_zh}",
+        f"# purpose_en: {purpose_en}",
+        f"# cwd: {Path.cwd()}",
+        f"# session: {session}",
+        f"# user: {destination['user']}",
+        f"# host: {destination['host']}",
+        f"# port: {destination['port']}",
+        f"# argv: {redact_sensitive_text(shlex.join([SSH_BIN, *args]))}",
+        f"# password_source: {password_source}",
+        f"# workspace_log: {workspace_log_path}",
+        *decoded_command_metadata(args),
+        "===== EXECUTED COMMAND =====",
+        redact_sensitive_text(cmd_line),
+        *stdin_audit_metadata(stdin_path, args),
+        "===== OUTPUT =====",
+        "",
+    ]
+    log_path.write_text("\n".join(header))
+
+
+def read_credential(options):
+    if os.environ.get("CODEX_SSH_PASSWORD"):
+        return os.environ["CODEX_SSH_PASSWORD"]
+    if options["password_file"]:
+        path = Path(options["password_file"]).expanduser()
+        return path.read_text().splitlines()[0]
+    return ""
+
+
+def build_askpass_exports(credential):
+    if not credential:
+        return "", []
+    password_fd, password_path = tempfile.mkstemp(prefix="codex-ssh-password-")
+    with os.fdopen(password_fd, "w") as fh:
+        fh.write(credential)
+        if not credential.endswith("\n"):
+            fh.write("\n")
+    os.chmod(password_path, 0o600)
+
+    fd, askpass_path = tempfile.mkstemp(prefix="codex-ssh-askpass-", suffix=".sh")
+    with os.fdopen(fd, "w") as fh:
+        fh.write("#!/usr/bin/env bash\n")
+        fh.write("head -n 1 \"$CODEX_SSH_ASKPASS_PASSWORD_FILE\"\n")
+    os.chmod(askpass_path, 0o700)
+    exports = " ".join(
+        [
+            "DISPLAY=${DISPLAY:-:0}",
+            "SSH_ASKPASS_REQUIRE=force",
+            f"SSH_ASKPASS={shlex.quote(askpass_path)}",
+            f"CODEX_SSH_ASKPASS_PASSWORD_FILE={shlex.quote(password_path)}",
+        ]
+    )
+    return exports + " ", [Path(askpass_path), Path(password_path)]
+
+
+def remove_paths(paths):
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+class WaitSessionInterrupted(Exception):
+    def __init__(self, signum):
+        super().__init__(f"wait session interrupted by signal {signum}")
+        self.signum = signum
+
+
+def stop_process_group(process, grace_seconds=0.5):
+    """Stop and reap a child started with start_new_session=True."""
+    if process is None or process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            pass
+    try:
+        process.wait(timeout=grace_seconds)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def session_timestamp():
+    nanoseconds = time.time_ns() % 1_000_000_000
+    return f"{time.strftime('%Y%m%d-%H%M%S')}-{nanoseconds:09d}"
+
+
+def build_inner_command(askpass_exports, command, cleanup):
+    return (
+        f"{askpass_exports}{command}; rc=$?; {cleanup}"
+        "echo; echo ssh exited: $rc; exit \"$rc\""
+    )
+
+
+def run_wait_session(args, codex_options, destination):
+    selector = connection_options(args)
+    stdin_path = resolve_stdin_file(codex_options)
+    validate_explicit_audit_metadata(codex_options)
+    raw_remote_command = extract_raw_remote_command(args)
+    purpose_zh, purpose_en = build_purpose_descriptions(
+        destination,
+        raw_remote_command,
+        codex_options,
+        stdin_path=stdin_path,
+    )
+    read_only = infer_read_only(
+        raw_remote_command,
+        codex_options,
+        stdin_path=stdin_path,
+    )
+    args = add_jump_agent_forwarding(args, codex_options["final_target"])
+    if stdin_path:
+        args = add_no_tty(args)
+    else:
+        args = add_interactive_tty(args, codex_options["final_target"])
+    args = build_final_hop_args(
+        args,
+        codex_options["final_target"],
+        no_tty=bool(stdin_path),
+    )
+    timestamp = session_timestamp()
+    target_suffix = f"-to-{safe_tmux_name(codex_options['final_target'])}" if codex_options["final_target"] else ""
+    session = safe_tmux_name(f"{SESSION_PREFIX}wait-{destination['host']}{target_suffix}-{timestamp}")
+    log_path = audit_paths(destination, session, codex_options["final_target"])
+    initialize_audit_log(log_path)
+    workspace_log_path = workspace_audit_hardlink(log_path)
+    write_header(
+        log_path,
+        workspace_log_path,
+        session,
+        destination,
+        args,
+        codex_options["password_source"],
+        stdin_path,
+        purpose_zh=purpose_zh,
+        purpose_en=purpose_en,
+        read_only=read_only,
+    )
+
+    credential = read_credential(codex_options)
+    _, secret_paths = build_askpass_exports(credential)
+    environment = os.environ.copy()
+    if secret_paths:
+        askpass_path, credential_path = secret_paths
+        environment.update(
+            {
+                "DISPLAY": environment.get("DISPLAY", ":0"),
+                "SSH_ASKPASS_REQUIRE": "force",
+                "SSH_ASKPASS": str(askpass_path),
+                "CODEX_SSH_ASKPASS_PASSWORD_FILE": str(credential_path),
+            }
+        )
+
+    stdin_fh = stdin_path.open("rb") if stdin_path else None
+    process = None
+    exit_code = 1
+    forward_stdout = True
+    last_output_byte = b""
+    original_signal_handlers = {}
+
+    def interrupt_wait(signum, _frame):
+        raise WaitSessionInterrupted(signum)
+
+    for handled_signal in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        original_signal_handlers[handled_signal] = signal.signal(
+            handled_signal, interrupt_wait
+        )
+    try:
+        process = subprocess.Popen(
+            [SSH_BIN, *args],
+            stdin=stdin_fh if stdin_fh else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=environment,
+            start_new_session=True,
+        )
+        if not codex_options["no_terminal"]:
+            open_terminal_for_wait(
+                log_path,
+                f"ssh: {codex_options['final_target'] or destination['host']}",
+                watch_pid=os.getpid(),
+            )
+        if process.stdout is None:
+            raise RuntimeError("failed to capture SSH output")
+        with log_path.open("ab", buffering=0) as log_fh:
+            while True:
+                chunk = process.stdout.read1(64 * 1024)
+                if not chunk:
+                    break
+                log_fh.write(chunk)
+                last_output_byte = chunk[-1:]
+                if forward_stdout:
+                    try:
+                        binary_stdout = getattr(sys.stdout, "buffer", None)
+                        if binary_stdout is not None:
+                            binary_stdout.write(chunk)
+                            binary_stdout.flush()
+                        else:
+                            sys.stdout.write(chunk.decode("utf-8", errors="replace"))
+                            sys.stdout.flush()
+                    except (BrokenPipeError, OSError):
+                        forward_stdout = False
+        exit_code = process.wait()
+    except WaitSessionInterrupted as exc:
+        exit_code = 128 + exc.signum
+    finally:
+        stop_process_group(process)
+        if process is not None and process.stdout is not None:
+            process.stdout.close()
+        if stdin_fh:
+            stdin_fh.close()
+        remove_paths(secret_paths)
+        for handled_signal, previous_handler in original_signal_handlers.items():
+            signal.signal(handled_signal, previous_handler)
+
+    with log_path.open("ab") as log_fh:
+        if last_output_byte and last_output_byte != b"\n":
+            log_fh.write(b"\n")
+        log_fh.write(f"ssh exited: {exit_code}\n".encode("ascii"))
+
+    record = {
+        "key": session_key(
+            destination,
+            final_target=codex_options["final_target"],
+            connection_options=selector,
+        ),
+        "session": session,
+        "audit_log": str(log_path),
+        "workspace_audit_log": str(workspace_log_path),
+        "cwd": str(Path.cwd()),
+        "user": destination["user"],
+        "host": destination["host"],
+        "port": destination["port"],
+        "final_target": codex_options["final_target"],
+        "connection_options": selector,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    update_latest(record)
+    return {
+        **record,
+        "destination": destination,
+        "reused": False,
+        "output": "",
+        "output_streamed": True,
+        "exit_code": exit_code,
+    }
+
+
+def start_session(args):
+    args, codex_options = split_codex_options(args)
+    args = normalize_relay_args(args)
+    if not args:
+        raise RuntimeError("usage: codex-ssh [ssh-options] destination [command]")
+    if not Path(SSH_BIN).exists():
+        raise RuntimeError(f"real ssh binary not found: {SSH_BIN}")
+
+    if codex_options["wait"]:
+        destination = parse_destination(args)
+        return run_wait_session(args, codex_options, destination)
+
+    destination_position = destination_index(args)
+    interactive = (
+        destination_position < len(args)
+        and destination_position + 1 == len(args)
+    )
+    selector = connection_options(args)
+    destination = parse_destination(args)
+    raw_remote_command = extract_raw_remote_command(args)
+    purpose_zh, purpose_en = build_purpose_descriptions(
+        destination,
+        raw_remote_command,
+        codex_options,
+    )
+    read_only = infer_read_only(
+        raw_remote_command,
+        codex_options,
+    )
+    args = add_jump_agent_forwarding(args, codex_options["final_target"])
+    args = add_interactive_tty(args, codex_options["final_target"])
+    args = build_final_hop_args(args, codex_options["final_target"])
+    key = session_key(
+        destination,
+        final_target=codex_options["final_target"],
+        connection_options=selector,
+    )
+    if not sys.stdin.isatty():
+        validate_explicit_audit_metadata(codex_options)
+    sessions = load_pruned_sessions()
+    if not codex_options["force_new"] and not codex_options["wait"] and key in sessions:
+        record = sessions[key]
+        append_reuse_audit_note(record, codex_options, read_only, purpose_zh, purpose_en)
+        configure_ssh_tmux_display(record["session"], codex_options["final_target"] or destination["host"])
+        update_latest(record)
+        if not codex_options["no_terminal"]:
+            clients = subprocess.check_output(
+                [TMUX_BIN, "list-clients", "-F", "#{session_name}"], text=True
+            ).splitlines()
+            if record["session"] not in clients:
+                open_terminal_for_tmux(
+                    record["session"],
+                    f"ssh: {codex_options['final_target'] or destination['host']}",
+                    log_path=record.get("audit_log"),
+                )
+        return {**record, "destination": destination, "reused": True}
+
+    timestamp = session_timestamp()
+    target_suffix = f"-to-{safe_tmux_name(codex_options['final_target'])}" if codex_options["final_target"] else ""
+    session = safe_tmux_name(f"{SESSION_PREFIX}{destination['host']}{target_suffix}-{timestamp}")
+    log_path = audit_paths(destination, session, codex_options["final_target"])
+    initialize_audit_log(log_path)
+    workspace_log_path = workspace_audit_hardlink(log_path)
+    write_header(
+        log_path,
+        workspace_log_path,
+        session,
+        destination,
+        args,
+        codex_options["password_source"],
+        purpose_zh=purpose_zh,
+        purpose_en=purpose_en,
+        read_only=read_only,
+    )
+
+    credential = read_credential(codex_options)
+    askpass_exports, secret_paths = build_askpass_exports(credential)
+    command = shlex.join([SSH_BIN, *args])
+    cleanup = ""
+    if secret_paths:
+        cleanup = "rm -f " + " ".join(shlex.quote(str(path)) for path in secret_paths) + "; "
+    inner_command = build_inner_command(askpass_exports, command, cleanup)
+    banner_text = build_pane_audit_banner(
+        log_path,
+        session,
+        destination,
+        purpose_zh=purpose_zh,
+        purpose_en=purpose_en,
+        read_only=read_only,
+        final_target=codex_options["final_target"],
+    )
+    banner_path = create_audit_banner_file(banner_text)
+    pane_command = (
+        f"cat {shlex.quote(str(banner_path))}; "
+        f"rm -f {shlex.quote(str(banner_path))}; "
+        "exec bash --noprofile --norc"
+    )
+    initial_pane = None
+    remote_pane = None
+    try:
+        subprocess.run(
+            [TMUX_BIN, "new-session", "-d", "-s", session, pane_command],
+            check=True,
+        )
+        configure_ssh_tmux_display(session, codex_options["final_target"] or destination["host"])
+        initial_pane = tmux_pane_state(session)
+        subprocess.run(
+            [TMUX_BIN, "pipe-pane", "-t", f"{session}:0.0", f"cat >> {shlex.quote(str(log_path))}"],
+            check=True,
+        )
+        subprocess.run(
+            [TMUX_BIN, "send-keys", "-t", f"{session}:0.0", inner_command, "C-m"],
+            check=True,
+        )
+        if initial_pane:
+            remote_pane = wait_for_remote_foreground(
+                session,
+                initial_pane["pane_pid"],
+            )
+    except Exception:
+        remove_paths([*secret_paths, banner_path])
+        if tmux_session_exists(session):
+            subprocess.run([TMUX_BIN, "kill-session", "-t", f"={session}"], check=False)
+        raise
+
+    record = {
+        "key": key,
+        "session": session,
+        "audit_log": str(log_path),
+        "workspace_audit_log": str(workspace_log_path),
+        "cwd": str(Path.cwd()),
+        "user": destination["user"],
+        "host": destination["host"],
+        "port": destination["port"],
+        "final_target": codex_options["final_target"],
+        "connection_options": selector,
+        "interactive": interactive,
+        "pane_pid": initial_pane["pane_pid"] if initial_pane else None,
+        "foreground_pid": remote_pane["foreground_pid"] if remote_pane else None,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    register_session_record(key, record)
+    update_latest(record)
+    if not codex_options["no_terminal"]:
+        open_terminal_for_tmux(
+            session,
+            f"ssh: {codex_options['final_target'] or destination['host']}",
+            log_path=log_path,
+        )
+    return {
+        **record,
+        "destination": destination,
+        "reused": False,
+    }
+
+
+def plan(args):
+    args, codex_options = split_codex_options(args)
+    args = normalize_relay_args(args)
+    selector = connection_options(args)
+    stdin_path = resolve_stdin_file(codex_options)
+    destination = parse_destination(args)
+    raw_remote_command = extract_raw_remote_command(args)
+    purpose_zh, purpose_en = build_purpose_descriptions(
+        destination,
+        raw_remote_command,
+        codex_options,
+        stdin_path=stdin_path,
+    )
+    read_only = infer_read_only(
+        raw_remote_command,
+        codex_options,
+        stdin_path=stdin_path,
+    )
+    args = add_jump_agent_forwarding(args, codex_options["final_target"])
+    if stdin_path:
+        args = add_no_tty(args)
+    else:
+        args = add_interactive_tty(args, codex_options["final_target"])
+    args = build_final_hop_args(
+        args,
+        codex_options["final_target"],
+        no_tty=bool(stdin_path),
+    )
+    timestamp = "YYYYMMDD-HHMMSS-NNNNNNNNN"
+    target_suffix = f"-to-{safe_tmux_name(codex_options['final_target'])}" if codex_options["final_target"] else ""
+    session = safe_tmux_name(f"{SESSION_PREFIX}{destination['host']}{target_suffix}-{timestamp}")
+    user_part = f"{destination['user']}@" if destination["user"] else ""
+    target = safe_filename(f"{user_part}{destination['host']}_p{destination['port']}")
+    if codex_options["final_target"]:
+        target = f"{target}_to_{safe_filename(codex_options['final_target'])}"
+    return {
+        "session_pattern": session,
+        "log_name_pattern": f"{target}_{timestamp}_{session}.log",
+        "destination": destination,
+        "argv": [SSH_BIN, *args],
+        "password_source": codex_options["password_source"],
+        "session_key": session_key(
+            destination,
+            final_target=codex_options["final_target"],
+            connection_options=selector,
+        ),
+        "force_new": codex_options["force_new"],
+        "wait": codex_options["wait"],
+        "stdin_file": str(stdin_path) if stdin_path else "",
+        "final_target": codex_options["final_target"],
+        "connection_options": selector,
+        "purpose_zh": purpose_zh,
+        "purpose_en": purpose_en,
+        "read_only": read_only,
+    }
+
+
+def send_file_to_session(args, final_target, send_file):
+    index = destination_index(args)
+    if index >= len(args):
+        raise RuntimeError("--send-file requires an SSH destination")
+    if index + 1 != len(args):
+        raise RuntimeError("--send-file does not accept a remote command")
+
+    destination = parse_destination(args)
+    selector = connection_options(args)
+    key = session_key(
+        destination,
+        final_target=final_target,
+        connection_options=selector,
+    )
+    sessions = load_pruned_sessions()
+    record = sessions.get(key)
+    if not record:
+        raise RuntimeError(
+            "--send-file requires an existing interactive session; "
+            "open it and verify the target prompt first"
+        )
+
+    session = record.get("session", "")
+    if not session or not tmux_pane_accepts_remote_input(record):
+        raise RuntimeError(
+            "the selected interactive session is no longer an active remote pane; "
+            "open a fresh session with --new and verify the target prompt"
+        )
+
+    _, payload = resolve_send_file(send_file)
+    update_latest(record)
+    subprocess.run(
+        [
+            TMUX_BIN,
+            "send-keys",
+            "-l",
+            "-t",
+            f"={session}:0.0",
+            "--",
+            payload,
+        ],
+        check=True,
+    )
+    return {
+        **record,
+        "destination": destination,
+        "sent_bytes": len(payload.encode("utf-8")),
+        "sent_lines": payload.count("\n"),
+    }
+
+
+def list_sessions():
+    sessions = load_pruned_sessions()
+    for record in sessions.values():
+        sync_audit_from_tmux(record)
+        print(
+            f"{record.get('session', '')}\t"
+            f"{record.get('user', '')}@{record.get('host', '')}:{record.get('port', '')}\t"
+            f"{record.get('cwd', '')}\t"
+            f"{record.get('audit_log', '')}"
+        )
+
+
+def kill_record(record):
+    sync_audit_from_tmux(record)
+    session = record.get("session", "")
+    if session and tmux_session_exists(session):
+        subprocess.run([TMUX_BIN, "kill-session", "-t", f"={session}"], check=False)
+
+
+def tmux_codex_sessions():
+    result = subprocess.run(
+        [TMUX_BIN, "list-sessions", "-F", "#{session_name}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    if result.returncode != 0:
+        return []
+    return [line for line in result.stdout.splitlines() if line.startswith(SESSION_PREFIX)]
+
+
+def pane_has_descendants(session):
+    pane = subprocess.run(
+        [TMUX_BIN, "display-message", "-p", "-t", f"={session}:0.0", "#{pane_pid}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    if pane.returncode != 0 or not pane.stdout.strip().isdigit():
+        return False
+
+    pane_pid = int(pane.stdout.strip())
+    output = subprocess.run(
+        ["ps", "-eo", "pid=,ppid="],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    ).stdout
+    rows = []
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and all(field.isdigit() for field in fields):
+            rows.append((int(fields[0]), int(fields[1])))
+
+    descendants = {pane_pid}
+    while True:
+        new = {pid for pid, parent in rows if parent in descendants} - descendants
+        if not new:
+            break
+        descendants.update(new)
+    return len(descendants) > 1
+
+
+def stale_credential_paths(minimum_age_seconds=300):
+    paths = []
+    now = time.time()
+    for pattern in ("codex-ssh-password-*", "codex-ssh-askpass-*"):
+        for path in Path(tempfile.gettempdir()).glob(pattern):
+            try:
+                age = now - path.stat().st_mtime
+            except OSError:
+                continue
+            if age >= minimum_age_seconds:
+                paths.append(path)
+    return paths
+
+
+def cleanup_sessions():
+    removed = 0
+    skipped = 0
+    sessions = load_pruned_sessions()
+    for session in tmux_codex_sessions():
+        if pane_has_descendants(session):
+            skipped += 1
+            continue
+        capture = subprocess.run(
+        [TMUX_BIN, "capture-pane", "-p", "-t", f"={session}:0.0", "-S", "-80"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).stdout
+        created = subprocess.run(
+        [TMUX_BIN, "display-message", "-p", "-t", f"={session}", "#{session_created}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).stdout.strip()
+        age = time.time() - int(created) if created.isdigit() else 0
+        if not any(marker in capture for marker in ("ssh exited:", "codex-ssh exited:")) and age < 300:
+            skipped += 1
+            continue
+        record = next(
+            (item for item in sessions.values() if item.get("session") == session),
+            {"session": session},
+        )
+        kill_record(record)
+        removed += 1
+
+    with locked_sessions() as current:
+        prune_sessions_in_place(current)
+    if skipped == 0:
+        remove_paths(stale_credential_paths())
+    print(f"removed_sessions={removed}")
+    print(f"skipped_active_or_recent={skipped}")
+
+
+def kill_sessions(args, kill_all=False, final_target=""):
+    sessions = load_pruned_sessions()
+    if kill_all:
+        for session in tmux_codex_sessions():
+            record = next(
+                (item for item in sessions.values() if item.get("session") == session),
+                {"session": session},
+            )
+            kill_record(record)
+        with locked_sessions() as current:
+            current.clear()
+        remove_paths(stale_credential_paths())
+        return
+
+    if args:
+        destination = parse_destination(args)
+        key = session_key(
+            destination,
+            final_target=final_target,
+            connection_options=connection_options(args),
+        )
+    else:
+        latest = LATEST_SESSION.read_text().strip() if LATEST_SESSION.exists() else ""
+        key = next((item_key for item_key, record in sessions.items() if record.get("session") == latest), "")
+    if not key or key not in sessions:
+        raise RuntimeError("no matching codex-ssh session to kill")
+    kill_record(sessions[key])
+    unregister_session_record(sessions[key].get("session", ""))
+
+
+def main():
+    if any(arg in ("--help", "-h") for arg in sys.argv[1:]):
+        print_help()
+        return
+
+    if sys.argv[1:2] == ["--audit-only-print-plan"]:
+        print(json.dumps(plan(sys.argv[2:]), ensure_ascii=False, indent=2))
+        return
+
+    args, options = split_codex_options(sys.argv[1:])
+    args = normalize_relay_args(args)
+    if options["command"] == "list":
+        list_sessions()
+        return
+    if options["command"] == "kill-all":
+        kill_sessions([], kill_all=True)
+        return
+    if options["command"] == "cleanup":
+        cleanup_sessions()
+        return
+    if options["command"] == "kill":
+        kill_args = args
+        if options["kill_target"]:
+            kill_args = [options["kill_target"]]
+        kill_sessions(kill_args, final_target=options["final_target"])
+        return
+    if options["command"] == "send-file":
+        result = send_file_to_session(
+            args,
+            options["final_target"],
+            options["send_file"],
+        )
+        print(
+            "已一次发送真实多行: "
+            f"{result['sent_lines']} 行, {result['sent_bytes']} 字节"
+        )
+        print(f"tmux会话: {result['session']}")
+        print(f"审计日志: {result['audit_log']}")
+        print(f"workspace审计日志: {result['workspace_audit_log']}")
+        return
+
+    result = start_session(sys.argv[1:])
+    if options["wait"]:
+        if not result.get("output_streamed"):
+            sys.stdout.write(result["output"])
+        raise SystemExit(result["exit_code"])
+    print(f"{'复用tmux会话' if result.get('reused') else 'tmux会话'}: {result['session']}")
+    print(f"审计日志: {result['audit_log']}")
+    print(f"workspace审计日志: {result['workspace_audit_log']}")
+    print(f"查看: tmux capture-pane -pt {result['session']} -S -80")
+    print("多行发送: codex-ssh --send-file <commands-file> [同一目标参数]")
+    print(f"接管: tmux attach -t {result['session']}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("已取消", file=sys.stderr)
+        sys.exit(130)
+    except Exception as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        sys.exit(1)

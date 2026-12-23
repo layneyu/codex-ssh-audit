@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mode=tmux
+watch_pid=""
+tmux_log_path=""
+if [[ "${1:-}" == "--log" ]]; then
+  shift
+  if [[ "${1:-}" == "--pid" ]]; then
+    if [[ $# -lt 4 ]]; then
+      echo "usage: tmux-attach-terminal --log [--pid <pid>] <audit-log> <title>" >&2
+      exit 2
+    fi
+    watch_pid=$2
+    shift 2
+  fi
+  if [[ $# -ne 2 ]]; then
+    echo "usage: tmux-attach-terminal --log [--pid <pid>] <audit-log> <title>" >&2
+    exit 2
+  fi
+  mode=log
+  log_path=$1
+  title=$2
+elif [[ $# -eq 2 || $# -eq 3 ]]; then
+  session=$1
+  title=$2
+  tmux_log_path=${3:-}
+else
+  echo "usage: tmux-attach-terminal <session> <title> [audit-log]" >&2
+  exit 2
+fi
+if [[ "${CODEX_NO_TERMINAL:-}" =~ ^(1|true|yes)$ ]]; then
+  exit 0
+fi
+if [[ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+  echo "tmux terminal skipped: no DISPLAY or WAYLAND_DISPLAY" >&2
+  exit 0
+fi
+
+close_prompt="审计完成后按 Enter 关闭此窗口，审计日志保留在磁盘..."
+
+if [[ "$mode" == log ]]; then
+  log_quoted=$(printf '%q' "$log_path")
+  prompt_quoted=$(printf '%q' "$close_prompt")
+  tail_pid_arg=""
+  if [[ "$watch_pid" =~ ^[0-9]+$ ]] && [[ "$watch_pid" -gt 0 ]]; then
+    tail_pid_arg="--pid=$watch_pid "
+  fi
+  attach_script="saw_exit=0; while IFS= read -r line; do printf '%s\\n' \"\$line\"; case \"\$line\" in ssh\\ exited:*|codex-ssh\\ exited:*) saw_exit=1; break;; esac; done < <(tail -n +1 -f ${tail_pid_arg}-- $log_quoted); if [[ \"\$saw_exit\" -eq 0 ]]; then echo; echo '[审计会话进程已结束（未写入正常退出标记，可能已被中止）]'; fi; echo; read -r -p $prompt_quoted || true"
+else
+  prompt_quoted=$(printf '%q' "$close_prompt")
+  show_log_cmd=""
+  if [[ -n "$tmux_log_path" ]]; then
+    tmux_log_quoted=$(printf '%q' "$tmux_log_path")
+    show_log_cmd="if [[ -r $tmux_log_quoted ]]; then echo; printf '===== AUDIT LOG: %s =====\\n' $tmux_log_quoted; log_size=\$(wc -c < $tmux_log_quoted 2>/dev/null || echo 0); if [[ \"\$log_size\" -le 262144 ]]; then cat -- $tmux_log_quoted; else head -n 25 -- $tmux_log_quoted; echo; echo \"... [日志共 \$log_size 字节，仅显示头 25 行与末尾 200 行，完整文件见上方路径] ...\"; echo; tail -n 200 -- $tmux_log_quoted; fi; echo; echo '===== END AUDIT LOG ====='; fi; "
+  fi
+  session_quoted=$(printf '%q' "=${session}")
+  attach_script="tmux attach-session -t $session_quoted; rc=\$?; echo; echo \"tmux session ended or detached (rc=\$rc)\"; ${show_log_cmd}echo; read -r -p $prompt_quoted || true"
+fi
+terminal=${CODEX_TERMINAL:-${CODEX_SSH_TERMINAL:-}}
+if [[ -z "$terminal" ]]; then
+  for candidate in gnome-terminal kitty alacritty xfce4-terminal xterm; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      terminal=$candidate
+      break
+    fi
+  done
+fi
+if [[ -z "$terminal" ]]; then
+  echo "tmux terminal skipped: no supported terminal found" >&2
+  exit 1
+fi
+
+read -r -a terminal_cmd <<< "$terminal"
+case "$(basename "${terminal_cmd[0]}")" in
+  kitty)
+    kitty_colors=(
+      --override background=#222D31 --override foreground=#d8d8d8
+      --override color0=#222D31 --override color1=#ab4642
+      --override color2=#7E807E --override color3=#f7ca88
+      --override color4=#7cafc2 --override color5=#ba8baf
+      --override color6=#1ABB9B --override color7=#d8d8d8
+      --override color8=#585858 --override color9=#ab4642
+      --override color10=#8D8F8D --override color11=#f7ca88
+      --override color12=#7cafc2 --override color13=#ba8baf
+      --override color14=#1ABB9B --override color15=#f8f8f8
+    )
+    terminal_cmd+=("${kitty_colors[@]}" --title "$title" bash -lc "$attach_script")
+    ;;
+  alacritty)
+    terminal_cmd+=(--title "$title" -- bash -lc "$attach_script")
+    ;;
+  gnome-terminal)
+    # An inherited GNOME screen may already have been closed.
+    unset GNOME_TERMINAL_SCREEN GNOME_TERMINAL_SERVICE
+    if ! "${terminal_cmd[@]}" --window --title="$title" -- bash -lc "$attach_script"; then
+      if command -v kitty >/dev/null 2>&1; then
+        setsid kitty --title "$title" bash -lc "$attach_script" </dev/null >/dev/null 2>&1 &
+      else
+        echo "GNOME terminal failed; no kitty fallback available" >&2
+        exit 1
+      fi
+    fi
+    exit 0
+    ;;
+  xfce4-terminal)
+    terminal_cmd+=(--title="$title" --command="bash -lc $(printf '%q' "$attach_script")")
+    ;;
+  xterm)
+    terminal_cmd+=(-T "$title" -e bash -lc "$attach_script")
+    ;;
+  *)
+    terminal_cmd+=(--title "$title" -- bash -lc "$attach_script")
+    ;;
+esac
+
+if [[ "${TMUX_ATTACH_TERMINAL_FOREGROUND:-}" =~ ^(1|true|yes)$ ]]; then
+  exec "${terminal_cmd[@]}"
+fi
+setsid "${terminal_cmd[@]}" </dev/null >/dev/null 2>&1 &

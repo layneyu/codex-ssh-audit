@@ -1,0 +1,8 @@
+{
+  "aliases": ["relay.example.com"],
+  "host": "relay.example.com",
+  "user": "operator",
+  "port": "22",
+  "hop_user": "operator",
+  "hop_sudo": false
+}

@@ -1,0 +1,41 @@
+name: Synthetic audit tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: ${{ matrix.os }} synthetic (macOS experimental)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Python and Bash syntax
+        run: |
+          python3 --version
+          python3 -m py_compile codex-ssh
+          bash -n tmux-attach-terminal
+      - name: Install tmux (standard runner)
+        shell: bash
+        run: |
+          if ! command -v tmux >/dev/null 2>&1; then
+            if [[ "$RUNNER_OS" == "Linux" ]]; then
+              sudo apt-get update
+              sudo apt-get install -y tmux
+            else
+              brew install tmux
+            fi
+          fi
+      - name: Run isolated fake SSH and tmux tests (no remote SSH or GUI)
+        env:
+          RUN_TMUX_INTEGRATION: "1"
+        run: python3 -m unittest discover -s tests -v

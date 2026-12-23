@@ -1,0 +1,7 @@
+.codex/
+*.log
+*.before-*
+__pycache__/
+*.pyc
+.env
+relay.json
