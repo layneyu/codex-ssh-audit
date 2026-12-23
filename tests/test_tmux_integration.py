@@ -20,7 +20,8 @@ class TestTmux(unittest.TestCase):
             env = dict(PATH=os.environ["PATH"], HOME=str(p/"home"),
                        CODEX_SSH_REAL_BIN=str(ssh), CODEX_SSH_AUDIT_DIR=str(p/"audit"),
                        CODEX_SSH_WORKSPACE_AUDIT_DIR=str(p/"workspace"),
-                       XDG_CONFIG_HOME=str(p/"config"), TERM="xterm", TMUX_TMPDIR=str(p/"tmux"))
+                       XDG_CONFIG_HOME=str(p/"config"), TERM="xterm", TMUX_TMPDIR=str(p/"tmux"),
+                       HISTFILE=os.devnull)
             def run(*args):
                 return subprocess.run([str(ROOT/"codex-ssh"),*args], cwd=p, env=env,
                                       capture_output=True,text=True,timeout=8)
@@ -43,4 +44,20 @@ class TestTmux(unittest.TestCase):
                 self.assertIn("SESSION REUSED",l)
                 self.assertIn("Synthetic reuse",l)
             finally:
+                # A tmux command can return before its server and pane finish
+                # exiting. Wait for the isolated processes before deleting HOME.
+                result = subprocess.run(["tmux","list-panes","-a","-F","#{pid} #{pane_pid}"],
+                                        env=env,capture_output=True,text=True,check=False)
+                pids = {int(i) for i in result.stdout.split() if i.isdigit()}
                 subprocess.run(["tmux","kill-server"],env=env,capture_output=True,check=False)
+                end = time.monotonic() + 5
+                while pids:
+                    for pid in tuple(pids):
+                        state = subprocess.run(["ps","-o","stat=","-p",str(pid)],
+                                               capture_output=True,text=True,check=False).stdout.strip()
+                        if not state or state.startswith("Z"):
+                            pids.remove(pid)
+                    if pids and time.monotonic() >= end:
+                        self.fail(f"isolated tmux teardown did not finish: {sorted(pids)}")
+                    if pids:
+                        time.sleep(.05)
