@@ -38,6 +38,18 @@ class TestAudit(unittest.TestCase):
         self.assertIn("--purpose-zh", r.stderr)
         self.assertNotIn("synthetic-output", r.stdout)
         self.assertFalse((self.p / "audit").exists())
+    def test_invalid_intent_is_rejected_before_ssh(self):
+        r = self.invoke(["--wait", "--no-terminal", "--purpose-zh", "演示", "--purpose-en", "Demo", "operator@example.com", "status"], CODEX_SSH_READ_ONLY="invalid")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("synthetic-output", r.stdout)
+        self.assertFalse((self.p / "audit").exists())
+
+    def test_conflicting_cli_intent_is_rejected(self):
+        r = self.invoke(["--wait", "--no-terminal", *META, "--mutating", "operator@example.com", "status"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("synthetic-output", r.stdout)
+        self.assertFalse((self.p / "audit").exists())
+
     def test_wait_output_and_private_dual_log(self):
         r = self.invoke(["--wait", "--no-terminal", *META, "operator@example.com", "status"])
         self.assertEqual(r.returncode, 0, r.stderr)

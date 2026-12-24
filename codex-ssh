@@ -97,6 +97,7 @@ SSH options and arguments are passed through to /usr/bin/ssh.
 def split_codex_options(args):
     clean_args = []
     control_modes = []
+    intent_flags = set()
     options = {
         "command": "connect",
         "force_new": False,
@@ -244,16 +245,20 @@ def split_codex_options(args):
             i += 1
             continue
         if arg == "--read-only":
+            intent_flags.add("yes")
             options["read_only"] = "yes"
             i += 1
             continue
         if arg in ("--mutating", "--write"):
+            intent_flags.add("no")
             options["read_only"] = "no"
             i += 1
             continue
         clean_args.append(arg)
         i += 1
 
+    if len(intent_flags) > 1:
+        raise RuntimeError("--read-only and --mutating/--write are mutually exclusive")
     if os.environ.get("CODEX_SSH_PASSWORD"):
         options["password_source"] = "CODEX_SSH_PASSWORD"
     elif options["password_file"]:
@@ -738,15 +743,42 @@ def launch_audit_terminal(cmd):
     return True
 
 
-def configure_ssh_tmux_display(session, target):
-    """Keep the audit terminal's status bar independent of the session ID."""
-    label = str(target).replace("#", "##")
+def tmux_literal_status(text, limit=110):
+    """User-controlled text is data, not a tmux format or a shell command."""
+    text = "".join(c if c.isprintable() else " " for c in str(text))
+    text = normalize_purpose_text(text)
+    if len(text) > limit:
+        text = text[:limit-1] + "…"
+    return text.replace("#", "##").replace("%", "%%")
+
+
+def configure_ssh_tmux_display(session, target, purpose_zh, codex_options):
+    """Show current declared intent on the session's top bar, outside the pane."""
+    explicit = (codex_options.get("read_only") or "").strip().lower()
+    if audit_metadata_policy() == "explicit-bypass":
+        badge = "[AUTO|推断]"
+    elif explicit in ("yes", "true", "1", "readonly", "read-only"):
+        badge = "[RO|只读]"
+    elif explicit in ("no", "false", "0", "write", "mutating"):
+        badge = "[RW|变更]"
+    else:
+        badge = "[?|未声明]"
+    label = tmux_literal_status(target, 60)
+    purpose = tmux_literal_status(redact_sensitive_text(purpose_zh))
     subprocess.run(
-        [TMUX_BIN, "set-option", "-t", session, "status-left", f"ssh: {label} "],
+        [TMUX_BIN, "set-option", "-t", session, "status-position", "top"],
         check=True,
     )
     subprocess.run(
-        [TMUX_BIN, "set-option", "-t", session, "status-left-length", "50"],
+        [TMUX_BIN, "set-option", "-t", session, "status", "on"],
+        check=True,
+    )
+    subprocess.run(
+        [TMUX_BIN, "set-option", "-t", session, "status-left", f"{badge} ssh: {label} | {purpose}"],
+        check=True,
+    )
+    subprocess.run(
+        [TMUX_BIN, "set-option", "-t", session, "status-left-length", "120"],
         check=True,
     )
     subprocess.run(
@@ -1389,8 +1421,9 @@ def validate_explicit_audit_metadata(codex_options):
         print("WARNING: explicit audit metadata enforcement bypassed; inferred labels are advisory", file=sys.stderr)
         return
     missing = []
-    if not (codex_options.get("read_only") or "").strip():
-        missing.append("--read-only 或 --mutating")
+    explicit = (codex_options.get("read_only") or "").strip().lower()
+    if explicit not in ("yes", "true", "1", "readonly", "read-only", "no", "false", "0", "write", "mutating"):
+        missing.append("--read-only 或 --mutating (valid explicit intent)")
     if not normalize_purpose_text(codex_options.get("purpose_zh", "")):
         missing.append('--purpose-zh "中文目的说明（从哪里取什么值/做什么操作、做什么加工、期望结果/判断）"')
     if not normalize_purpose_text(codex_options.get("purpose_en", "")):
@@ -1831,7 +1864,7 @@ def start_session(args):
     if not codex_options["force_new"] and not codex_options["wait"] and key in sessions:
         record = sessions[key]
         append_reuse_audit_note(record, codex_options, read_only, purpose_zh, purpose_en)
-        configure_ssh_tmux_display(record["session"], codex_options["final_target"] or destination["host"])
+        configure_ssh_tmux_display(record["session"], codex_options["final_target"] or destination["host"], purpose_zh, codex_options)
         update_latest(record)
         if not codex_options["no_terminal"]:
             clients = subprocess.check_output(
@@ -1892,7 +1925,7 @@ def start_session(args):
             [TMUX_BIN, "new-session", "-d", "-s", session, pane_command],
             check=True,
         )
-        configure_ssh_tmux_display(session, codex_options["final_target"] or destination["host"])
+        configure_ssh_tmux_display(session, codex_options["final_target"] or destination["host"], purpose_zh, codex_options)
         initial_pane = tmux_pane_state(session)
         subprocess.run(
             [TMUX_BIN, "pipe-pane", "-t", f"{session}:0.0", f"cat >> {shlex.quote(str(log_path))}"],
